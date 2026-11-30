@@ -63,6 +63,11 @@ class AkismetWebTestCase extends BackdropWebTestCase {
    */
   protected $akismetClass = 'AkismetBackdropTestLocal';
 
+  /**
+   * @var bool
+   */
+  protected $disableDefaultSetup;
+
   function __construct($test_id = NULL) {
     parent::__construct($test_id);
     // Hide this base class in assertions.
@@ -142,6 +147,12 @@ class AkismetWebTestCase extends BackdropWebTestCase {
       }
       $this->admin_user = $this->backdropCreateUser($permissions);
     }
+
+    // The 'testing' profile grants no permissions to anonymous visitors, so the
+    // default 'node' front page 403s whenever the internal browser gets logged
+    // out (user/logout redirects to it), producing 'access denied' watchdog
+    // entries. Mirror the standard profile's default here.
+    user_role_grant_permissions(BACKDROP_ANONYMOUS_ROLE, array('access content'));
 
   }
 
@@ -484,7 +495,7 @@ class AkismetWebTestCase extends BackdropWebTestCase {
    * @param string $success_message
    *   An optional message to test does not appear after submission.
    */
-  protected function assertSpamSubmit($url, array $spam_fields, ?array $edit = array(), $button, $success_message = '') {
+  protected function assertSpamSubmit($url, array $spam_fields, ?array $edit = array(), $button = '', $success_message = '') {
     // NOTE: This will not work with the live API.
     $edit += array_fill_keys($spam_fields, 'spam');
     $this->backdropPost($url, $edit, $button);
@@ -508,7 +519,7 @@ class AkismetWebTestCase extends BackdropWebTestCase {
    * @param string $success_message
    *   An optional message to test does appear after submission.
    */
-  protected function assertHamSubmit($url, array $ham_fields, ?array $edit = array(), $button, $success_message = '') {
+  protected function assertHamSubmit($url, array $ham_fields, ?array $edit = array(), $button = '', $success_message = '') {
     // Note: There is no way to force a ham response from the live API, but
     // it will usually return a ham response for content that looks like
     // it's just a test comment.
@@ -535,7 +546,7 @@ class AkismetWebTestCase extends BackdropWebTestCase {
    *   An optional message to test does appear after successful form and CAPTCHA
    *   submission.
    */
-  protected function assertUnsureSubmit($url, array $unsure_fields, ?array $edit = array(), $button, $success_message = '') {
+  protected function assertUnsureSubmit($url, array $unsure_fields, ?array $edit = array(), $button = '', $success_message = '') {
     $edit += array_fill_keys($unsure_fields, 'viagra-test-123');
     $this->backdropPost($url, $edit, $button);
     return;
@@ -637,6 +648,8 @@ class AkismetWebTestCase extends BackdropWebTestCase {
 
   /**
    * Retrieve a field value by ID.
+   *
+   * @param string $id
    */
   protected function getFieldValueByID($id) {
     $fields = $this->xpath($this->constructFieldXpath('id', $id));
@@ -645,6 +658,8 @@ class AkismetWebTestCase extends BackdropWebTestCase {
 
   /**
    * Retrieve a field value by name.
+   *
+   * @param string $name
    */
   protected function getFieldValueByName($name) {
     $fields = $this->xpath($this->constructFieldXpath('name', $name));
@@ -671,11 +686,9 @@ class AkismetWebTestCase extends BackdropWebTestCase {
     $this->refreshVariables();
 
     // Retrieve last recorded values.
-    $config = config('akismet.settings');
-    $storage = $config->get($function);
+    $storage = state_get($function, array());
     $return = ($retain ? end($storage) : array_shift($storage));
-    $config->set($function, $storage);
-    $config->save();
+    state_set($function, $storage);
 
     return $return;
   }
@@ -692,9 +705,7 @@ class AkismetWebTestCase extends BackdropWebTestCase {
     $function = 'akismet_test_server_' . $resource;
 
     // Delete the variable.
-    $config = config('akismet.settings');
-    $config->clear($function);
-    $config->save();
+    state_del($function);
   }
 
   /**
@@ -747,6 +758,22 @@ class AkismetWebTestCase extends BackdropWebTestCase {
     }
     $this->assertAkismetWatchdogMessages($options['watchdog']);
     return $output;
+  }
+
+  /**
+   * Overrides BackdropWebTestCase::backdropLogout().
+   *
+   * backdropLogin() invokes backdropLogout() whenever the parent site's global
+   * $user is authenticated (e.g. when running tests from the Testing UI), even
+   * before anyone has logged in on the fresh test site. Requesting user/logout
+   * as anonymous returns 403, creating an 'access denied' watchdog entry that
+   * assertAkismetWatchdogMessages() reports as an exception. Skip entirely.
+   */
+  protected function backdropLogout() {
+    if (!$this->loggedInUser) {
+      return;
+    }
+    parent::backdropLogout();
   }
 
   /**
@@ -876,7 +903,7 @@ class AkismetTestingModeTestCase extends AkismetWebTestCase {
 
     // Enable testing mode warnings.
     $config = config('akismet.settings');
-    $config->clear('akismet_testing_mode_omit_warning');
+    $config->set('akismet_testing_mode_omit_warning', NULL);
     $config->save();
 
     $this->admin_user = $this->backdropCreateUser(array(
@@ -1000,7 +1027,7 @@ class AkismetInstallationTestCase extends AkismetWebTestCase {
     $this->clickLink('Run cron manually');
 
     // Install the Akismet module.
-    $this->backdropPost('admin/modules', array('modules[Other][akismet][enable]' => TRUE), t('Save configuration'));
+    $this->backdropPost('admin/modules', array('modules[Spam control][akismet][enable]' => TRUE), t('Save configuration'));
     $this->assertRaw($message_missing . ' ' . $admin_message, t('Post installation warning found.'));
 
     // Verify that forms can be submitted without valid Akismet module configuration.
@@ -1163,6 +1190,10 @@ class AkismetResponseTestCase extends AkismetResponseLocalTestCase {
 class AkismetAccessTestCase extends AkismetWebTestCase {
   protected $akismetClass = 'AkismetBackdropTestLocal';
 
+  function setUp() {
+    parent::setUp();
+  }
+
   /**
    * Configure an invalid API key and ensure error message.
    */
@@ -1198,6 +1229,7 @@ class AkismetAccessTestCase extends AkismetWebTestCase {
     // akismet' permission. This user should not have access to the Akismet
     // settings page.
     $this->web_user = $this->backdropCreateUser(array_diff((array) module_invoke_all('perm'), array('administer akismet')));
+
     $this->backdropLogin($this->web_user);
     $this->backdropGet('admin/config/content/akismet', array('watchdog' => WATCHDOG_WARNING));
     $this->assertResponse(403);
@@ -1211,12 +1243,16 @@ class AkismetBypassAccessTestCase extends AkismetWebTestCase {
   // Requires entity-level access permissions.
   protected $profile = 'standard';
 
+  function setUp() {
+    parent::setUp();
+  }
+
   /**
    * Tests 'bypass access' property of registered forms.
    */
   public function testBypassAccess() {
     // Allow comment title
-    config_set('node.type.post', 'settings.comment_subject_field', TRUE);
+    config_set('node.type.post', 'settings.comment_title_options', 'custom');
 
     $this->backdropLogin($this->admin_user);
     $this->setProtectionUI('comment_node_post_form');
@@ -1274,7 +1310,15 @@ class AkismetFallbackModeTestCase extends AkismetWebTestCase {
   function setUp() {
     parent::setUp(array('node', 'comment'));
 
-    $this->backdropCreateContentType(array('type' => 'post', 'name' => 'Post'));
+    $this->backdropCreateContentType(array(
+      'type' => 'post',
+      'name' => 'Post',
+      'settings' => array(
+        'comment_enabled' => TRUE,
+        'comment_default' => COMMENT_NODE_OPEN,
+      ),
+      'is_new' => TRUE,
+    ));
   }
 
   /**
@@ -1790,7 +1834,15 @@ class AkismetCommentFormTestCase extends AkismetWebTestCase {
   function setUp() {
     parent::setUp(array('comment'));
 
-    $this->backdropCreateContentType(array('type' => 'post', 'name' => 'Post'));
+    $this->backdropCreateContentType(array(
+      'type' => 'post',
+      'name' => 'Post',
+      'settings' => array(
+        'comment_enabled' => TRUE,
+        'comment_default' => COMMENT_NODE_OPEN,
+      ),
+      'is_new' => TRUE,
+    ));
 
     $this->web_user = $this->backdropCreateUser(array('access content', 'create post content', 'access comments', 'post comments', 'skip comment approval'));
     $this->node = $this->backdropCreateNode(array('type' => 'post', 'uid' => $this->web_user->uid));
@@ -1861,7 +1913,7 @@ class AkismetCommentFormTestCase extends AkismetWebTestCase {
    *
    * @param int $nid
    *
-   * @return DatabaseStatementInterface
+   * @return int
    */
   private function getCommentCount($nid) {
     return db_query('SELECT comment_count FROM {node_comment_statistics} WHERE nid = :nid', array(':nid' => $nid))->fetchField();
@@ -1900,7 +1952,6 @@ class AkismetActionsTestCase extends AkismetWebTestCase {
 
   function setUp() {
     parent::setUp(array('comment'));
-    $this->web_user = $this->backdropCreateUser(array('create post content', 'access comments', 'post comments', 'skip comment approval'));
 
     $this->backdropLogin($this->admin_user);
     $this->setProtectionUI('post_node_form');
@@ -1910,6 +1961,7 @@ class AkismetActionsTestCase extends AkismetWebTestCase {
     // Login and submit a node.
     $this->nodes = array();
     $this->comments = array();
+    $this->web_user = $this->backdropCreateUser(array('create post content', 'access comments', 'post comments', 'skip comment approval'));
     $this->backdropLogin($this->web_user);
     for ($i = 0; $i < 2; $i++) {
       // Create a test node.
@@ -1924,7 +1976,9 @@ class AkismetActionsTestCase extends AkismetWebTestCase {
         'comment_body[und][0][value]' => 'ham',
       );
       $this->backdropPost(NULL, $edit, t('Save'));
-      $this->comments[] = db_query('SELECT * FROM {comment} WHERE subject = :comment AND nid = :nid', array(':comment' => $edit['comment_body[und][0][value]'], ':nid' => $node->nid))->fetchObject();
+      /** @var DatabaseStatementPrefetch $query */
+      $query = db_query('SELECT * FROM {comment} WHERE subject = :comment AND nid = :nid', array(':comment' => $edit['comment_body[und][0][value]'], ':nid' => $node->nid));
+      $this->comments[] = $query->fetchObject();
       $this->nodes[] = $node;
     }
   }
@@ -1945,23 +1999,22 @@ class AkismetActionsTestCase extends AkismetWebTestCase {
     $comment_entities = entity_load_multiple('comment', $cids);
 
     // Verify that all comments are currently published.
-    $published = db_query('SELECT * FROM {comment} WHERE cid IN (:cids) AND status = 1', array(':cids' => $cids))->fetchAll();
+    $published = db_query('SELECT * FROM {comment} WHERE cid IN (:cids) AND status = 1', array(':cids' => $cids))->fetchAllAssoc('cid');
     $this->assertEqual(count($published), count($comment_entities));
 
     // Call the unpublish action.
     // Login and unpublish the comments.
+    // This assumes the old Manage comment page is not a view.
     $this->backdropLogin($this->admin_user);
-    $this->backdropGet('admin/content/comment');
-    $edit = array(
-        'action' => 'akismet_comment_unpublish_action',
-        'comments[0]' => TRUE,
-        'comments[1]' => TRUE,
-    );
-    $this->backdropPost(NULL, $edit, t('Update'));
-    //$this->backdropPost(NULL, array(), t('Delete'));
+    $edit = array();
+    $edit['operation'] = 'akismet_unpublish_comment_action';
+    foreach ($cids as $cid) {
+      $edit['comments[' . $cid . ']'] = TRUE;
+    }
+    $this->backdropPost('admin/content/comment', $edit, t('Execute'));
 
     // Verify that all comments are now unpublished.
-    $published = db_query('SELECT * FROM {comment} WHERE cid IN (:cids) AND status = 1', array(':cids' => $cids))->fetchAll();
+    $published = db_query('SELECT * FROM {comment} WHERE cid IN (:cids) AND status = 1', array(':cids' => $cids))->fetchAllAssoc('cid');
     $this->assertEqual(count($published), 0);
 
     // Verify that all comments have been marked as spam.
@@ -1987,7 +2040,7 @@ class AkismetActionsTestCase extends AkismetWebTestCase {
     $node_entities = entity_load_multiple('node', $nids);
 
     // Verify that all nodes are currently published.
-    $published = db_query('SELECT * FROM {node} WHERE nid IN (:nids) AND status = 1', array(':nids' => $nids))->fetchAll();
+    $published = db_query('SELECT * FROM {node} WHERE nid IN (:nids) AND status = 1', array(':nids' => $nids))->fetchAllAssoc('nid');
     $this->assertEqual(count($published), count($node_entities));
 
     // Call the unpublish action.
@@ -2002,7 +2055,7 @@ class AkismetActionsTestCase extends AkismetWebTestCase {
     $this->backdropPost(NULL, $edit, t('Execute'));
 
     // Verify that all nodes are now unpublished.
-    $published = db_query('SELECT * FROM {node} WHERE nid IN (:nids) AND status = 1', array(':nids' => $nids))->fetchAll();
+    $published = db_query('SELECT * FROM {node} WHERE nid IN (:nids) AND status = 1', array(':nids' => $nids))->fetchAllAssoc('nid');
     $this->assertEqual(count($published), 0);
 
     // Verify that all nodes have been marked as spam.
@@ -2019,6 +2072,10 @@ class AkismetActionsTestCase extends AkismetWebTestCase {
 class AkismetDataCRUDTestCase extends AkismetWebTestCase {
 
   protected $akismetClass = 'AkismetBackdropTestLocal';
+
+  function setUp() {
+    parent::setUp();
+  }
 
   /**
    * Verify that Akismet data can be updated.
@@ -2313,7 +2370,7 @@ class AkismetReportTestCase extends AkismetWebTestCase {
 
     config_set('node.type.post', 'settings.comment_preview', BACKDROP_OPTIONAL);
     // Allow comment title
-    config_set('node.type.post', 'settings.comment_subject_field', TRUE);
+    config_set('node.type.post', 'settings.comment_title_options', 'custom');
 
     $this->web_user = $this->backdropCreateUser(array('edit own post content', 'create post content', 'access comments', 'post comments', 'skip comment approval'));
   }
@@ -2334,7 +2391,9 @@ class AkismetReportTestCase extends AkismetWebTestCase {
       'comment_body[und][0][value]' => 'ham',
     );
     $this->backdropPost('node/' . $this->node->nid, $edit, t('Save'));
-    $this->comment = db_query('SELECT * FROM {comment} WHERE subject = :comment AND nid = :nid', array(':comment' => $edit['comment_body[und][0][value]'], ':nid' => $this->node->nid))->fetchObject();
+    /** @var DatabaseStatementPrefetch $query */
+    $query = db_query('SELECT * FROM {comment} WHERE subject = :comment AND nid = :nid', array(':comment' => $edit['comment_body[und][0][value]'], ':nid' => $this->node->nid));
+    $this->comment = $query->fetchObject();
     $this->assertTrue($this->comment, t('Comment was found in the database.'));
     $this->assertAkismetData('comment', $this->comment->cid);
 
@@ -2366,7 +2425,7 @@ class AkismetReportTestCase extends AkismetWebTestCase {
     $this->node = $this->backdropCreateNode(array('type' => 'post'));
     config_set('node.type.post', 'settings.comment_preview', BACKDROP_OPTIONAL);
     // Allow comment title
-    config_set('node.type.post', 'settings.comment_subject_field', TRUE);
+    config_set('node.type.post', 'settings.comment_title_options', 'custom');
 
     // Post 3 comments.
     $this->backdropLogin($this->web_user);
@@ -2377,7 +2436,9 @@ class AkismetReportTestCase extends AkismetWebTestCase {
         'comment_body[und][0][value]' => 'ham',
       );
       $this->backdropPost('node/' . $this->node->nid, $edit, t('Save'));
-      $this->comments[$num] = db_query('SELECT * FROM {comment} WHERE subject = :subject AND nid = :nid', array(':subject' => $edit['subject'], ':nid' => $this->node->nid))->fetchObject();
+      /** @var DatabaseStatementPrefetch $query */
+      $query = db_query('SELECT * FROM {comment} WHERE subject = :subject AND nid = :nid', array(':subject' => $edit['subject'], ':nid' => $this->node->nid));
+      $this->comments[$num] = $query->fetchObject();
       $this->assertTrue($this->comments[$num], t('Comment was found in the database.'));
       $this->assertAkismetData('comment', $this->comments[$num]->cid);
     }
@@ -2393,7 +2454,7 @@ class AkismetReportTestCase extends AkismetWebTestCase {
       $this->assertText($comment->subject, t('Comment found.'));
       $edit["comments[{$comment->cid}]"] = TRUE;
     }
-    $this->backdropPost(NULL, $edit, t('Update'));
+    $this->backdropPost(NULL, $edit, t('Execute'));
     foreach ($this->comments as $comment) {
       $this->assertText($comment->subject, t('Comment found.'));
     }

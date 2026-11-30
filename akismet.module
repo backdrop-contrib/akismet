@@ -2581,7 +2581,7 @@ function akismet_node_unpublish_action(Node $node, $context) {
 function akismet_form_comment_admin_overview_alter(&$form, &$form_state, $form_id) {
   // Ensure action is available to old comment admin overview.
   if ($form_state['build_info']['args'][0] != 'approval') {
-    $form['options']['operation']['#options']['akismet_unpublish_comment_action'] = t('Report as spam and unpublish');
+    $form['operations']['operation']['#options']['akismet_unpublish_comment_action'] = t('Report as spam and unpublish');
   }
   $form['#submit'][] = "akismet_form_comment_admin_overview_submit";
 }
